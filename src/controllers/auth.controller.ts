@@ -16,10 +16,16 @@ import {
     generateURI
 } from "otplib";
 import type { AuthRequest } from "../middlewares/auth.middleware";
+import {
+    generateOtp,
+    saveRegisterOtp,
+    verifyRegisterOtp,
+} from "../services/otp.service";
+import { sendRegisterOtpEmail } from "../services/mail.service";
 
 export const register = async (req: Request, res: Response) => {
     try {
-        const { 
+        const {
             email,
             password,
             firstName,
@@ -28,46 +34,152 @@ export const register = async (req: Request, res: Response) => {
             phoneNumber,
         } = req.body;
 
-        if (!email || !password || !firstName || !lastName || !phoneNumber) {
+        if (!email || !password || !firstName || !lastName || !userName || !phoneNumber) {
             return res.status(400).json({
                 success: false,
-                message: "Missing required fields",
+                message: "Vui lòng điền đầy đủ thông tin đăng ký",
             });
         }
 
         const normalizedEmail = email.trim().toLowerCase();
-        //const normalizedUserName = userName.trim().toLowerCase();
         const normalizedPhoneNumber = phoneNumber.replace(/\s/g, "");
 
         const existingUser = await userService.getUserByEmail(normalizedEmail);
         const existinguserName = await userService.getUserByUserName(userName);
+        const existingPhone = await prisma.users.findUnique({
+            where: { phone_number: normalizedPhoneNumber },
+        });
 
         if (existingUser) {
             return res.status(409).json({
                 success: false,
-                message: "Email already exists",
+                message: "Email đã tồn tại",
             });
         }
         if (existinguserName) {
             return res.status(409).json({
                 success: false,
-                message: "Username already exists",
+                message: "Username đã tồn tại",
+            });
+        }
+        if (existingPhone) {
+            return res.status(409).json({
+                success: false,
+                message: "Số điện thoại đã tồn tại",
             });
         }
 
         const passwordHash = await authService.hashPassword(password);
+        const otp = generateOtp();
 
-        const user = await userService.createUser(normalizedEmail, passwordHash, firstName, lastName, userName, normalizedPhoneNumber);
+        // Lưu OTP + thông tin user tạm vào Redis (hạn 5 phút, chờ gửi lại 60s)
+        const saveResult = await saveRegisterOtp(normalizedEmail, otp, {
+            email: normalizedEmail,
+            passwordHash,
+            firstName: firstName.trim(),
+            lastName: lastName.trim(),
+            userName: userName.trim(),
+            phoneNumber: normalizedPhoneNumber,
+        });
+
+        if (!saveResult.success) {
+            return res.status(429).json({
+                success: false,
+                message: `Vui lòng đợi ${saveResult.waitSeconds} giây nữa để gửi lại mã OTP`,
+                retryAfterSeconds: saveResult.waitSeconds,
+            });
+        }
+
+        await sendRegisterOtpEmail(normalizedEmail, otp);
+
+        return res.status(200).json({
+            success: true,
+            message: "Mã OTP đã được gửi tới email của bạn",
+            data: {
+                email: normalizedEmail,
+                cooldownSeconds: 60,
+            },
+        });
+    } catch (error) {
+        console.error("Register error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Internal server error",
+        });
+    }
+};
+
+export const verifyRegisterOtpHandler = async (req: Request, res: Response) => {
+    try {
+        const { email, otp } = req.body;
+
+        if (!email || !otp) {
+            return res.status(400).json({
+                success: false,
+                message: "Vui lòng nhập đầy đủ email và mã OTP",
+            });
+        }
+
+        const normalizedEmail = email.trim().toLowerCase();
+        const verifyResult = await verifyRegisterOtp(normalizedEmail, String(otp));
+
+        if (!verifyResult.success || !verifyResult.pendingUser) {
+            return res.status(400).json({
+                success: false,
+                message: verifyResult.message || "Mã OTP không hợp lệ",
+            });
+        }
+
+        const pendingUser = verifyResult.pendingUser;
+
+        // Kiểm tra lại lần cuối phòng trường hợp email/username vừa bị người khác đăng ký
+        const existingUser = await userService.getUserByEmail(pendingUser.email);
+        if (existingUser) {
+            return res.status(409).json({
+                success: false,
+                message: "Email đã tồn tại",
+            });
+        }
+
+        const existingUserName = await userService.getUserByUserName(pendingUser.userName);
+        if (existingUserName) {
+            return res.status(409).json({
+                success: false,
+                message: "Username đã tồn tại",
+            });
+        }
+
+        if (pendingUser.phoneNumber) {
+            const existingPhone = await prisma.users.findUnique({
+                where: { phone_number: pendingUser.phoneNumber },
+            });
+            if (existingPhone) {
+                return res.status(409).json({
+                    success: false,
+                    message: "Số điện thoại đã tồn tại",
+                });
+            }
+        }
+
+        const user = await userService.createUser(
+            pendingUser.email,
+            pendingUser.passwordHash,
+            pendingUser.firstName,
+            pendingUser.lastName,
+            pendingUser.userName,
+            pendingUser.phoneNumber ?? ""
+        );
 
         return res.status(201).json({
             success: true,
-            message: "Register successfully",
+            message: "Đăng ký tài khoản thành công",
             data: {
                 id: user.id.toString(),
                 email: user.email,
             },
         });
     } catch (error) {
+        console.error("Verify register OTP error:", error);
         return res.status(500).json({
             success: false,
             message: "Internal server error",
@@ -428,19 +540,16 @@ export const logout = async (req: Request, res: Response) => {
 };
 export const googleLogin = async (req: Request, res: Response) => {
     try {
-        const { credential, accessToken: googleAccessToken } = req.body;
+        const { accessToken: googleAccessToken } = req.body;
 
-        if (!credential && !googleAccessToken) {
+        if (!googleAccessToken) {
             return res.status(400).json({
                 success: false,
                 message: "Google token is required",
             });
         }
 
-        const user = await authService.loginOrRegisterWithGoogle({
-            credential,
-            accessToken: googleAccessToken,
-        });
+        const user = await authService.loginOrRegisterWithGoogle(googleAccessToken);
 
         const accessToken = createAccessToken(user.id);
         const refreshToken = createRefreshToken(user.id);
