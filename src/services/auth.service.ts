@@ -1,69 +1,29 @@
-import { OAuth2Client } from "google-auth-library";
 import axios from "axios";
 
-export const verifyGoogleToken = async ({
-    credential,
-    accessToken,
-}: {
-    credential?: string | undefined;
-    accessToken?: string | undefined;
-}) => {
-    if (credential) {
-        const googleClientId = process.env.GOOGLE_CLIENT_ID;
-        const client = new OAuth2Client(googleClientId);
-        const options: { idToken: string; audience?: string } = {
-            idToken: credential,
-        };
-        if (googleClientId) {
-            options.audience = googleClientId;
-        }
-        const ticket = await client.verifyIdToken(options);
-        const payload = ticket.getPayload();
-        if (!payload || !payload.email) {
-            throw new Error("INVALID_GOOGLE_TOKEN");
-        }
-        return {
-            googleId: payload.sub,
-            email: payload.email.toLowerCase().trim(),
-            name: payload.name || "User",
-            firstName: payload.given_name || payload.name || "User",
-            lastName: payload.family_name || "",
-            avatar: payload.picture || null,
-        };
+export const verifyGoogleToken = async (accessToken: string) => {
+    if (!accessToken) {
+        throw new Error("MISSING_GOOGLE_TOKEN");
     }
 
-    if (accessToken) {
-        const response = await axios.get("https://www.googleapis.com/oauth2/v3/userinfo", {
-            headers: { Authorization: `Bearer ${accessToken}` },
-        });
-        const data = response.data;
-        if (!data || !data.email) {
-            throw new Error("INVALID_GOOGLE_TOKEN");
-        }
-        return {
-            googleId: data.sub,
-            email: data.email.toLowerCase().trim(),
-            name: data.name || "User",
-            firstName: data.given_name || data.name || "User",
-            lastName: data.family_name || "",
-            avatar: data.picture || null,
-        };
+    const response = await axios.get("https://www.googleapis.com/oauth2/v3/userinfo", {
+        headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const data = response.data;
+    if (!data || !data.email) {
+        throw new Error("INVALID_GOOGLE_TOKEN");
     }
-
-    throw new Error("MISSING_GOOGLE_TOKEN");
+    return {
+        googleId: data.sub,
+        email: data.email.toLowerCase().trim(),
+        name: data.name || "User",
+        firstName: data.given_name || data.name || "User",
+        lastName: data.family_name || "",
+        avatar: data.picture || null,
+    };
 };
 
-export const loginOrRegisterWithGoogle = async ({
-    credential,
-    accessToken,
-}: {
-    credential?: string | undefined;
-    accessToken?: string | undefined;
-}) => {
-    const googleProfile = await verifyGoogleToken({
-        ...(credential ? { credential } : {}),
-        ...(accessToken ? { accessToken } : {}),
-    });
+export const loginOrRegisterWithGoogle = async (accessToken: string) => {
+    const googleProfile = await verifyGoogleToken(accessToken);
 
     // 1. Tìm user theo google_id
     let user = await prisma.users.findUnique({

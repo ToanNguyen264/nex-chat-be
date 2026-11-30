@@ -6,6 +6,7 @@ import type { AuthRequest } from "../middlewares/auth.middleware";
 const router = Router();
 
 router.post("/register", authController.register);
+router.post("/verify-register-otp", authController.verifyRegisterOtpHandler);
 router.post("/login", authController.login);
 router.post("/google", authController.googleLogin);
 router.post("/refresh", authController.refresh);
